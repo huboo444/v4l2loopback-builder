@@ -80,7 +80,8 @@ jobs:
             exit 1
           }
           ls -lh ./release_assets
-          ARCHIVE=$(find ./release_assets -maxdepth 1 -type f \( -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.tar.xz' -o -iname '*.zip' \) | head -n 1 || true)
+          ARCHIVE=$(find ./release_assets -maxdepth 1 -type f -iname '*kernel*.tar*' | head -n 1 || true)
+          [[ -n "$ARCHIVE" ]] || ARCHIVE=$(find ./release_assets -maxdepth 1 -type f \( -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.tar.xz' -o -iname '*.zip' \) | head -n 1 || true)
           [[ -n "$ARCHIVE" ]] || { echo "[ERROR] Release '$RELEASE_TAG' 中未找到 .tar.gz / .zip 内核源码包" >&2; exit 1; }
           echo "archive_path=$(realpath "$ARCHIVE")" >> "$GITHUB_OUTPUT"
 
