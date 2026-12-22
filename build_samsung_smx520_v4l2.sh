@@ -90,6 +90,9 @@ prepare_kernel_source() {
         else
             git clone --depth=1 "$KERNEL_GIT_URL" "$SRC_STAGE"
         fi
+        local cloned_sha
+        cloned_sha="$(git -C "$SRC_STAGE" rev-parse --short HEAD 2>/dev/null || echo 'UNKNOWN')"
+        echo "[INFO] 内核仓库克隆完成: branch=${KERNEL_GIT_BRANCH:-default}, commit=${cloned_sha}"
         return 0
     fi
 
@@ -274,7 +277,7 @@ done
 echo "[PASS] module_layout (${EXPECTED_LAYOUT_CRC}) 与 V4L2 核心符号 100% 比特级对齐！"
 
 echo "=== [6/6] 编译 v4l2loopback.ko 并强制过零 Panic ELF ABI 门禁 ==="
-make "${MAKE_ARGS[@]}" KCFLAGS="-Wno-error" M="$V4L2_DIR" modules
+make "${MAKE_ARGS[@]}" KCFLAGS="-Wno-error -Werror=cast-function-type-strict" M="$V4L2_DIR" modules
 cp "${V4L2_DIR}/v4l2loopback.ko" ./v4l2loopback.ko
 
 llvm-nm -u ./v4l2loopback.ko | awk '{print $2}' | sort -u > ./v4l2loopback_needed_syms.txt

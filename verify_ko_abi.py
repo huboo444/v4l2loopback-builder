@@ -131,7 +131,7 @@ def cmd_extract(ko_files: list[Path], out_path: Path) -> int:
     return 0
 
 
-def cmd_gate(baseline_path: Path, target_ko: Path) -> int:
+def cmd_gate(baseline_path: Path, target_ko: Path, as_json: bool = False) -> int:
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     meta = inspect_ko(target_ko)
 
@@ -167,6 +167,22 @@ def cmd_gate(baseline_path: Path, target_ko: Path) -> int:
             else:
                 matched_syms += 1
 
+    if as_json:
+        report = {
+            "status": "APPROVED" if not errors else "BLOCKED",
+            "target_ko": str(target_ko),
+            "vermagic": meta.vermagic,
+            "kcfi_detected": meta.has_kcfi_hint,
+            "device_kcfi": bool(baseline.get("kcfi_detected")),
+            "matched_symbols": matched_syms,
+            "total_symbols": len(meta.symbols),
+            "module_layout_crc": meta.symbols.get("module_layout"),
+            "expected_module_layout_crc": base_syms.get("module_layout"),
+            "errors": errors,
+        }
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 1 if errors else 0
+
     print("=== v4l2loopback.ko 零 Panic ELF ABI 门禁报告 ===")
     print(f"目标模块     : {target_ko}")
     print(f"目标 vermagic: {meta.vermagic}")
@@ -194,11 +210,12 @@ def main() -> int:
     p_gate = sub.add_parser("gate", help="加载前强校验编译产物 v4l2loopback.ko")
     p_gate.add_argument("--baseline", type=Path, required=True)
     p_gate.add_argument("--ko", type=Path, required=True)
+    p_gate.add_argument("--json", action="store_true", help="输出结构化 JSON 门禁报告")
 
     args = p.parse_args()
     if args.cmd == "extract":
         return cmd_extract(args.ko_files, args.out)
-    return cmd_gate(args.baseline, args.ko)
+    return cmd_gate(args.baseline, args.ko, as_json=args.json)
 
 
 if __name__ == "__main__":

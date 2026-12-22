@@ -5,17 +5,17 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '存放三星 Kernel.tar.gz 或 Opensource.zip 的本仓库 Release Tag（默认 kernel-src）'
+        description: '可选：存放三星 Kernel.tar.gz 或 Opensource.zip 的 Release Tag（仅在清空 kernel_git_url 时使用）'
         required: false
         default: 'kernel-src'
       kernel_git_url:
-        description: '可选：若直接从 Git 仓库克隆 SM-X520 内核树，填 URL（留空则从 Release Asset 拉取）'
+        description: 'SM-X520 同源内核 Git 仓库 URL（默认已指向公开同源仓库，留空则回退 Release Asset）'
         required: false
-        default: ''
+        default: 'https://github.com/dx4m/android_kernel_gts10fewifi.git'
       kernel_git_branch:
-        description: '可选：搭配 kernel_git_url 使用的分支名'
+        description: '搭配 kernel_git_url 使用的分支名'
         required: false
-        default: ''
+        default: 'android15-6.6'
   push:
     branches: [ main, master ]
 
@@ -65,15 +65,53 @@ jobs:
             git curl ca-certificates unzip bc bison flex libssl-dev libelf-dev \
             dwarves cpio rsync zstd python3 make gcc-aarch64-linux-gnu gh
 
-      - name: 4. 从 GitHub Release 拉取三星 SM-X520 官方内核归档
+      - name: 4. 解析内核源码获取策略
+        id: resolve_src
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_GIT_URL: ${{ inputs.kernel_git_url }}
+          INPUT_GIT_BRANCH: ${{ inputs.kernel_git_branch }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          DEFAULT_GIT_URL="https://github.com/dx4m/android_kernel_gts10fewifi.git"
+          DEFAULT_GIT_BRANCH="android15-6.6"
+          DEFAULT_RELEASE_TAG="kernel-src"
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            GIT_URL="${INPUT_GIT_URL:-}"
+            GIT_BRANCH="${INPUT_GIT_BRANCH:-$DEFAULT_GIT_BRANCH}"
+            RELEASE_TAG="${INPUT_RELEASE_TAG:-$DEFAULT_RELEASE_TAG}"
+          else
+            GIT_URL="$DEFAULT_GIT_URL"
+            GIT_BRANCH="$DEFAULT_GIT_BRANCH"
+            RELEASE_TAG="$DEFAULT_RELEASE_TAG"
+          fi
+
+          if [[ -n "$GIT_URL" ]]; then
+            USE_RELEASE="false"
+            echo "[SRC] 使用 Git 源码树: url=${GIT_URL}, branch=${GIT_BRANCH}"
+          else
+            USE_RELEASE="true"
+            echo "[SRC] 使用 Release 归档: tag=${RELEASE_TAG}"
+          fi
+
+          {
+            echo "kernel_git_url=${GIT_URL}"
+            echo "kernel_git_branch=${GIT_BRANCH}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "use_release=${USE_RELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 5. 从 GitHub Release 拉取三星 SM-X520 官方内核归档（可选回退）
         id: fetch_src
-        if: ${{ inputs.kernel_git_url == '' }}
+        if: ${{ steps.resolve_src.outputs.use_release == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.resolve_src.outputs.release_tag }}
         run: |
           set -euo pipefail
           mkdir -p ./release_assets
-          RELEASE_TAG="${{ inputs.release_tag || 'kernel-src' }}"
           echo "正在尝试从 Release Tag: ${RELEASE_TAG} 下载内核源码包..."
           gh release download "$RELEASE_TAG" --dir ./release_assets || {
             echo "[WARN] 无法从 Release '$RELEASE_TAG' 自动下载源码包，请确认是否已创建名为 '$RELEASE_TAG' 的 Release 并上传 Kernel.tar.gz！" >&2
@@ -85,16 +123,16 @@ jobs:
           [[ -n "$ARCHIVE" ]] || { echo "[ERROR] Release '$RELEASE_TAG' 中未找到 .tar.gz / .zip 内核源码包" >&2; exit 1; }
           echo "archive_path=$(realpath "$ARCHIVE")" >> "$GITHUB_OUTPUT"
 
-      - name: 5. 执行三星 SM-X520 对齐编译与 0x4e276f37 零 Panic 门禁
+      - name: 6. 执行三星 SM-X520 对齐编译与 0x4e276f37 零 Panic 门禁
         env:
-          KERNEL_ARCHIVE: ${{ steps.fetch_src.outputs.archive_path }}
-          KERNEL_GIT_URL: ${{ inputs.kernel_git_url }}
-          KERNEL_GIT_BRANCH: ${{ inputs.kernel_git_branch }}
+          KERNEL_ARCHIVE: ${{ steps.fetch_src.outputs.archive_path || '' }}
+          KERNEL_GIT_URL: ${{ steps.resolve_src.outputs.kernel_git_url }}
+          KERNEL_GIT_BRANCH: ${{ steps.resolve_src.outputs.kernel_git_branch }}
         run: |
           chmod +x build_samsung_smx520_v4l2.sh
           ./build_samsung_smx520_v4l2.sh
 
-      - name: 6. 上传产物与全量 ABI/Kconfig 诊断报告
+      - name: 7. 上传产物与全量 ABI/Kconfig 诊断报告
         if: always()
         uses: actions/upload-artifact@v4
         with:
