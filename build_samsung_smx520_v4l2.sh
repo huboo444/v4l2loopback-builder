@@ -246,6 +246,127 @@ if [[ ! -d "${V4L2_DIR}/.git" ]]; then
     git clone --depth=1 https://github.com/umlaeute/v4l2loopback.git "$V4L2_DIR"
 fi
 
+# 消除 CONFIG_MODULE_SIG_PROTECT 拦截的 2 个非白名单辅助函数 (v4l2_fill_pixfmt / v4l2_fill_pixfmt_mp)
+patch_v4l2loopback_gki_sig_protect() {
+    local vdir="$1"
+    local src="${vdir}/v4l2loopback.c"
+    [[ -f "$src" ]] || { echo "[ERROR] 缺少 ${src}" >&2; return 1; }
+
+    python3 - "$src" <<'PY'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+text = p.read_text(encoding="utf-8")
+marker = "v4l2lb_fill_pixfmt_mp"
+if marker in text:
+    print("[SKIP] v4l2loopback.c 已包含 GKI CONFIG_MODULE_SIG_PROTECT 内联补丁")
+    raise SystemExit(0)
+
+anchor = "#include <media/v4l2-common.h>\n"
+count = text.count(anchor)
+if count != 1:
+    print(f"[ERROR] 未能唯一匹配锚点 ({count} 次): {anchor.strip()}", file=sys.stderr)
+    raise SystemExit(1)
+
+shim = anchor + """
+/* GKI CONFIG_MODULE_SIG_PROTECT compat: v4l2_fill_pixfmt(_mp) are not in abi_gki_aarch64_* */
+static inline unsigned int v4l2lb_format_block_w(const struct v4l2_format_info *info, int plane)
+{
+\treturn info->block_w[plane] ? info->block_w[plane] : 1;
+}
+static inline unsigned int v4l2lb_format_block_h(const struct v4l2_format_info *info, int plane)
+{
+\treturn info->block_h[plane] ? info->block_h[plane] : 1;
+}
+static int v4l2lb_fill_pixfmt_mp(struct v4l2_pix_format_mplane *pixfmt,
+\t\t\t\t u32 pixelformat, u32 width, u32 height)
+{
+\tconst struct v4l2_format_info *info;
+\tstruct v4l2_plane_pix_format *plane;
+\tint i;
+
+\tinfo = v4l2_format_info(pixelformat);
+\tif (!info)
+\t\treturn -EINVAL;
+
+\tpixfmt->width = width;
+\tpixfmt->height = height;
+\tpixfmt->pixelformat = pixelformat;
+\tpixfmt->num_planes = info->mem_planes;
+
+\tif (info->mem_planes == 1) {
+\t\tplane = &pixfmt->plane_fmt[0];
+\t\tplane->bytesperline = ALIGN(width, v4l2lb_format_block_w(info, 0)) * info->bpp[0] / info->bpp_div[0];
+\t\tplane->sizeimage = 0;
+
+\t\tfor (i = 0; i < info->comp_planes; i++) {
+\t\t\tunsigned int hdiv = (i == 0) ? 1 : info->hdiv;
+\t\t\tunsigned int vdiv = (i == 0) ? 1 : info->vdiv;
+\t\t\tunsigned int aligned_width = ALIGN(width, v4l2lb_format_block_w(info, i));
+\t\t\tunsigned int aligned_height = ALIGN(height, v4l2lb_format_block_h(info, i));
+
+\t\t\tplane->sizeimage += info->bpp[i] *
+\t\t\t\tDIV_ROUND_UP(aligned_width, hdiv) *
+\t\t\t\tDIV_ROUND_UP(aligned_height, vdiv) / info->bpp_div[i];
+\t\t}
+\t} else {
+\t\tfor (i = 0; i < info->comp_planes; i++) {
+\t\t\tunsigned int hdiv = (i == 0) ? 1 : info->hdiv;
+\t\t\tunsigned int vdiv = (i == 0) ? 1 : info->vdiv;
+\t\t\tunsigned int aligned_width = ALIGN(width, v4l2lb_format_block_w(info, i));
+\t\t\tunsigned int aligned_height = ALIGN(height, v4l2lb_format_block_h(info, i));
+
+\t\t\tplane = &pixfmt->plane_fmt[i];
+\t\t\tplane->bytesperline =
+\t\t\t\tinfo->bpp[i] * DIV_ROUND_UP(aligned_width, hdiv) / info->bpp_div[i];
+\t\t\tplane->sizeimage =
+\t\t\t\tplane->bytesperline * DIV_ROUND_UP(aligned_height, vdiv);
+\t\t}
+\t}
+\treturn 0;
+}
+static int v4l2lb_fill_pixfmt(struct v4l2_pix_format *pixfmt, u32 pixelformat,
+\t\t\t      u32 width, u32 height)
+{
+\tconst struct v4l2_format_info *info;
+\tint i;
+
+\tinfo = v4l2_format_info(pixelformat);
+\tif (!info)
+\t\treturn -EINVAL;
+\tif (info->mem_planes > 1)
+\t\treturn -EINVAL;
+
+\tpixfmt->width = width;
+\tpixfmt->height = height;
+\tpixfmt->pixelformat = pixelformat;
+\tpixfmt->bytesperline = ALIGN(width, v4l2lb_format_block_w(info, 0)) * info->bpp[0] / info->bpp_div[0];
+\tpixfmt->sizeimage = 0;
+
+\tfor (i = 0; i < info->comp_planes; i++) {
+\t\tunsigned int hdiv = (i == 0) ? 1 : info->hdiv;
+\t\tunsigned int vdiv = (i == 0) ? 1 : info->vdiv;
+\t\tunsigned int aligned_width = ALIGN(width, v4l2lb_format_block_w(info, i));
+\t\tunsigned int aligned_height = ALIGN(height, v4l2lb_format_block_h(info, i));
+
+\t\tpixfmt->sizeimage += info->bpp[i] *
+\t\t\tDIV_ROUND_UP(aligned_width, hdiv) *
+\t\t\tDIV_ROUND_UP(aligned_height, vdiv) / info->bpp_div[i];
+\t}
+\treturn 0;
+}
+#define v4l2_fill_pixfmt v4l2lb_fill_pixfmt
+#define v4l2_fill_pixfmt_mp v4l2lb_fill_pixfmt_mp
+"""
+
+p.write_text(text.replace(anchor, shim, 1), encoding="utf-8")
+print("[PASS] 已内联 v4l2_fill_pixfmt / v4l2_fill_pixfmt_mp 以兼容 GKI CONFIG_MODULE_SIG_PROTECT")
+PY
+}
+
+patch_v4l2loopback_gki_sig_protect "${V4L2_DIR}"
+
 echo "=== [4/6] 注入设备真实 .config 并执行 12 项三星配置存活门禁 ==="
 gzip -dc "$(pwd)/device_config.gz" > "${KERNEL_DIR}/.config"
 touch "${KERNEL_DIR}/.scmversion"
@@ -367,6 +488,36 @@ make "${MAKE_ARGS[@]}" KCFLAGS="-Wno-error -Werror=cast-function-type-strict" M=
 cp "${V4L2_DIR}/v4l2loopback.ko" ./v4l2loopback.ko
 
 llvm-nm -u ./v4l2loopback.ko | awk '{print $2}' | sort -u > ./v4l2loopback_needed_syms.txt
+
+# 强制校验所有外部引用符号均位于 GKI CONFIG_MODULE_SIG_PROTECT 未保护白名单内
+python3 - "${KERNEL_DIR}" ./v4l2loopback_needed_syms.txt <<'PY'
+import sys
+from pathlib import Path
+
+kdir = Path(sys.argv[1])
+needed = [l.strip() for l in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if l.strip()]
+abi_files = sorted(p for p in (kdir / "android").glob("abi_gki_aarch64_*") if not p.name.endswith(".stg"))
+if not abi_files:
+    print("[WARN] 未找到 android/abi_gki_aarch64_*，跳过 GKI 白名单校验", file=sys.stderr)
+    raise SystemExit(0)
+
+allowed = set()
+for p in abi_files:
+    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if s and not s.startswith("[") and not s.startswith("#"):
+            allowed.add(s)
+
+blocked = [s for s in needed if s not in allowed]
+print(f"[CHECK] GKI CONFIG_MODULE_SIG_PROTECT 白名单校验: {len(needed) - len(blocked)}/{len(needed)} 放行 (union={len(allowed)})")
+if blocked:
+    print("[ABORT] 以下符号不在 GKI 未保护白名单内，真机 insmod 将触发 -EACCES (Permission denied):", file=sys.stderr)
+    for s in blocked:
+        print(f"  - {s}", file=sys.stderr)
+    raise SystemExit(7)
+print("[PASS] 全部外部符号均通过 GKI CONFIG_MODULE_SIG_PROTECT 白名单放行！")
+PY
+
 python3 verify_ko_abi.py gate --baseline kmi_baseline.json --ko ./v4l2loopback.ko --json | tee gate_report.json
 python3 verify_ko_abi.py gate --baseline kmi_baseline.json --ko ./v4l2loopback.ko
 echo "[SUCCESS] 门禁 APPROVED！产物可安全推送上机: $(pwd)/v4l2loopback.ko"
