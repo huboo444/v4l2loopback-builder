@@ -182,6 +182,65 @@ KERNEL_DIR="$(locate_kernel_root)" || {
 KVER_SUB=$(awk '/^SUBLEVEL =/{print $3; exit}' "${KERNEL_DIR}/Makefile")
 echo "[PASS] 定位到内核根目录: ${KERNEL_DIR} (版本=6.6.${KVER_SUB})"
 
+# 应用 Droidspaces GKI 6.6 SYSVIPC kABI 补丁（001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch）
+apply_droidspaces_sysvipc_kabi_patch() {
+    local kdir="$1"
+    local sched_h="${kdir}/include/linux/sched.h"
+    [[ -f "$sched_h" ]] || { echo "[ERROR] 缺少 ${sched_h}" >&2; return 1; }
+
+    python3 - "$sched_h" <<'PY'
+import sys
+from pathlib import Path
+
+sched_path = Path(sys.argv[1])
+text = sched_path.read_text(encoding="utf-8")
+
+if "ANDROID_KABI_USE(6, struct sysv_sem sysvsem)" in text:
+    print("[SKIP] include/linux/sched.h 已包含 Droidspaces SYSVIPC kABI 补丁")
+    raise SystemExit(0)
+
+old1 = (
+    "#ifdef CONFIG_SYSVIPC\n"
+    "\tstruct sysv_sem\t\t\tsysvsem;\n"
+    "\tstruct sysv_shm\t\t\tsysvshm;\n"
+    "#endif"
+)
+new1 = (
+    "#ifdef CONFIG_SYSVIPC\n"
+    "\t/* moved to ANDROID_KABI_RESERVE(6..8) by Droidspaces GKI 6.6 kABI patch */\n"
+    "#endif"
+)
+
+old2 = (
+    "\tANDROID_KABI_RESERVE(6);\n"
+    "\tANDROID_KABI_RESERVE(7);\n"
+    "\tANDROID_KABI_RESERVE(8);"
+)
+new2 = (
+    "#ifdef CONFIG_SYSVIPC\n"
+    "\tANDROID_KABI_USE(6, struct sysv_sem sysvsem);\n"
+    "\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);\n"
+    "#else\n"
+    "\tANDROID_KABI_RESERVE(6);\n"
+    "\tANDROID_KABI_RESERVE(7);\n"
+    "\tANDROID_KABI_RESERVE(8);\n"
+    "#endif"
+)
+
+c1 = text.count(old1)
+c2 = text.count(old2)
+if c1 != 1 or c2 != 1:
+    print(f"[ERROR] SYSVIPC kABI 补丁锚点匹配异常 (old1={c1}, old2={c2})，立即中止！", file=sys.stderr)
+    raise SystemExit(1)
+
+text = text.replace(old1, new1, 1).replace(old2, new2, 1)
+sched_path.write_text(text, encoding="utf-8")
+print("[PASS] 已成功应用 Droidspaces GKI 6.6 SYSVIPC kABI 补丁 (ANDROID_KABI_RESERVE 6..8)")
+PY
+}
+
+apply_droidspaces_sysvipc_kabi_patch "${KERNEL_DIR}"
+
 echo "=== [3/6] 拉取最新 v4l2loopback 源码 ==="
 if [[ ! -d "${V4L2_DIR}/.git" ]]; then
     git clone --depth=1 https://github.com/umlaeute/v4l2loopback.git "$V4L2_DIR"
@@ -229,6 +288,33 @@ if [[ -f "$(pwd)/diff_kconfig.py" ]]; then
 fi
 
 assert_samsung_configs_survived "${KERNEL_DIR}/.config"
+
+echo "=== [4.5/6] 10 秒快速黄金锚点预检 (kernel/module/main.o + v4l2-dev.o) ==="
+make "${MAKE_ARGS[@]}" prepare
+make "${MAKE_ARGS[@]}" kernel/module/main.o drivers/media/v4l2-core/v4l2-dev.o
+
+extract_obj_crc() {
+    local obj="$1" sym="$2"
+    [[ -f "$obj" ]] || return 0
+    local hex
+    hex="$(llvm-nm "$obj" 2>/dev/null | awk -v s="__crc_${sym}" '$3 == s {print $1; exit}' || true)"
+    if [[ -n "$hex" ]]; then
+        printf '0x%s\n' "${hex: -8}"
+    fi
+}
+
+FAST_ML_CRC="$(extract_obj_crc "${KERNEL_DIR}/kernel/module/main.o" "module_layout")"
+FAST_VR_CRC="$(extract_obj_crc "${KERNEL_DIR}/drivers/media/v4l2-core/v4l2-dev.o" "__video_register_device")"
+echo "[FAST-CHECK] module_layout           = ${FAST_ML_CRC:-MISSING} (expected = ${EXPECTED_LAYOUT_CRC})"
+echo "[FAST-CHECK] __video_register_device = ${FAST_VR_CRC:-MISSING} (expected = 0x0cea54e3)"
+
+if [[ -n "$FAST_ML_CRC" && "${FAST_ML_CRC,,}" != "${EXPECTED_LAYOUT_CRC,,}" ]]; then
+    echo "[ABORT] 10 秒快速预检未命中 ${EXPECTED_LAYOUT_CRC}！提前熔断避免盲跑 15 分钟。" >&2
+    exit 5
+fi
+if [[ -n "$FAST_ML_CRC" ]]; then
+    echo "[PASS] 10 秒快速预检命中 ${EXPECTED_LAYOUT_CRC}！继续全量构建..."
+fi
 
 echo "=== [5/6] 受控构建 vmlinux 以生成 vmlinux.symvers 并校验 0x4e276f37 黄金锚点 ==="
 VMLINUX_RC=0
